@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { createAsyncSceneStore } from '../../src/core/ScenePersistence.js'
 import { createIndexedDbSceneKV } from '../../../../src/utils/indexedDbSceneKV.js'
-import { readSceneLocal, saveSceneLocal } from '../../../../src/utils/sceneLocalStore.js'
+import { gcLocalScenes, readSceneLocal, saveSceneLocal, saveSceneLocalSync } from '../../../../src/utils/sceneLocalStore.js'
 
 function makeScene(name, shapes = []) {
   return { format: 'lixsketch', version: 1, sessionID: name, name, shapes }
@@ -87,6 +87,110 @@ describe('IndexedDB scene persistence ordering', () => {
       } finally {
         cleanupKV.close()
       }
+    }
+  })
+
+  it('keeps a synchronous fallback readable if it races async pointer publication', async () => {
+    const key = `lixsketch-autosave-issue-462-race-${crypto.randomUUID()}`
+    const older = makeScene('async snapshot')
+    const newer = makeScene('synchronous fallback')
+    const originalSet = Storage.prototype.setItem
+    let injected = false
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (storageKey, value) {
+      if (storageKey === key && value.startsWith('idb:') && !injected) {
+        injected = true
+        saveSceneLocalSync(key, newer)
+      }
+      return originalSet.call(this, storageKey, value)
+    })
+
+    try {
+      const result = await saveSceneLocal(key, older)
+      expect(injected).toBe(true)
+      expect(result.stale).toBe(true)
+      expect(localStorage.getItem(key)).toMatch(/^idb:/)
+      expect((await readSceneLocal(key)).scene).toEqual(newer)
+    } finally {
+      setSpy.mockRestore()
+      localStorage.removeItem(key)
+      const encodedKey = encodeURIComponent(key)
+      for (const storageKey of Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter(Boolean)) {
+        if (storageKey.startsWith(`lixsketch-sync-head:${encodedKey}`)
+          || storageKey.startsWith(`lixsketch-sync-item:${encodedKey}:`)) localStorage.removeItem(storageKey)
+      }
+      const cleanupKV = createIndexedDbSceneKV()
+      try { await cleanupKV.delete(`scene:${key}`) } finally { cleanupKV.close() }
+    }
+  })
+
+  it('protects a committed scene when GC uses a pointer snapshot captured before publication', async () => {
+    const key = `lixsketch-autosave-issue-462-gc-${crypto.randomUUID()}`
+    const scene = makeScene('scene with asset', [{
+      type: 'image',
+      href: `data:image/png;base64,${'g'.repeat(1500)}`,
+    }])
+    const originalSet = Storage.prototype.setItem
+    let gcRun
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (storageKey, value) {
+      if (storageKey === key && value.startsWith('idb:') && !gcRun) gcRun = gcLocalScenes()
+      return originalSet.call(this, storageKey, value)
+    })
+
+    try {
+      await saveSceneLocal(key, scene)
+      await gcRun
+      expect((await readSceneLocal(key)).scene).toEqual(scene)
+    } finally {
+      setSpy.mockRestore()
+      localStorage.removeItem(key)
+      const encodedKey = encodeURIComponent(key)
+      for (const storageKey of Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter(Boolean)) {
+        if (storageKey.startsWith(`lixsketch-sync-head:${encodedKey}`)
+          || storageKey.startsWith(`lixsketch-sync-item:${encodedKey}:`)) localStorage.removeItem(storageKey)
+      }
+      const cleanupKV = createIndexedDbSceneKV()
+      try { await cleanupKV.delete(`scene:${key}`) } finally { cleanupKV.close() }
+    }
+  })
+
+  it('falls back when an IDB pointer write fails and rejects if no local copy can be written', async () => {
+    const key = `lixsketch-autosave-issue-462-pointer-error-${crypto.randomUUID()}`
+    const scene = makeScene('recoverable fallback')
+    const originalSet = Storage.prototype.setItem
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (storageKey, value) {
+      if (storageKey === key && value.startsWith('idb:')) throw new DOMException('blocked pointer', 'QuotaExceededError')
+      return originalSet.call(this, storageKey, value)
+    })
+
+    try {
+      const result = await saveSceneLocal(key, scene)
+      expect(result.via).toBe('localStorage')
+      expect((await readSceneLocal(key)).scene).toEqual(scene)
+    } finally {
+      setSpy.mockRestore()
+      localStorage.removeItem(key)
+      const encodedKey = encodeURIComponent(key)
+      for (const storageKey of Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter(Boolean)) {
+        if (storageKey.startsWith(`lixsketch-sync-head:${encodedKey}`)
+          || storageKey.startsWith(`lixsketch-sync-item:${encodedKey}:`)) localStorage.removeItem(storageKey)
+      }
+      const cleanupKV = createIndexedDbSceneKV()
+      try { await cleanupKV.delete(`scene:${key}`) } finally { cleanupKV.close() }
+    }
+
+    const blockedKey = `lixsketch-autosave-issue-462-no-pointer-${crypto.randomUUID()}`
+    const blockedSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (storageKey, value) {
+      if (storageKey.includes(encodeURIComponent(blockedKey)) || storageKey === blockedKey) {
+        throw new DOMException('storage unavailable', 'QuotaExceededError')
+      }
+      return originalSet.call(this, storageKey, value)
+    })
+    try {
+      await expect(saveSceneLocal(blockedKey, makeScene('not recoverable'))).rejects.toThrow()
+      expect(await readSceneLocal(blockedKey)).toBeNull()
+    } finally {
+      blockedSpy.mockRestore()
+      localStorage.removeItem(blockedKey)
     }
   })
 })

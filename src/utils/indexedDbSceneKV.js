@@ -3,6 +3,10 @@ import { collectAssetRefs } from '@elixpo/lixsketch/src/core/ScenePersistence.js
 const DEFAULT_DB_NAME = 'lixsketch-local'
 const STORE_NAME = 'kv'
 const REVISION_PREFIX = 'scene-revision:'
+const COMMITTED_PREFIX = 'scene-committed:'
+const PENDING_PREFIX = 'scene-pending:'
+const PENDING_WRITE_TTL_MS = 60 * 60 * 1000
+const pendingKey = (key, revision) => `${PENDING_PREFIX}${encodeURIComponent(key)}:${revision}`
 
 /**
  * IndexedDB adapter for local scene persistence. Scene revisions live beside
@@ -98,41 +102,65 @@ export function createIndexedDbSceneKV({ dbName = DEFAULT_DB_NAME } = {}) {
           const current = Number.isSafeInteger(request.result) ? request.result : 0
           const revision = current + 1
           store.put(revision, revisionKey)
+          store.put({ key, revision, updatedAt: Date.now(), state: 'preparing' }, pendingKey(key, revision))
           setResult(revision)
         }
       })
     },
-    async commitSceneIfCurrent(key, revision, record, assets) {
+    async commitSceneIfCurrent(key, revision, record, assets, shouldCommit = () => true) {
       return transact((store, setResult) => {
-        const request = store.get(`${REVISION_PREFIX}${key}`)
+        const committedKey = `${COMMITTED_PREFIX}${key}`
+        const request = store.get(committedKey)
         request.onsuccess = () => {
-          if (request.result !== revision) {
+          if (!shouldCommit() || (request.result || 0) >= revision) {
             setResult(false)
             return
           }
-          for (const [id, value] of assets) {
-            const assetKey = `asset:${id}`
-            const assetRequest = store.get(assetKey)
+          const assetEntries = Array.from(assets.entries())
+          const existingAssets = new Map()
+          let remaining = assetEntries.length
+          const finalize = () => {
+            if (!shouldCommit()) { setResult(false); return }
+            for (const [id, value] of assetEntries) {
+              if (existingAssets.get(id) == null) store.put(value, `asset:${id}`)
+            }
+            store.put({ ...record, revision }, `scene:${key}`)
+            store.put(revision, committedKey)
+            store.put({ key, revision, state: 'committed', updatedAt: Date.now() }, pendingKey(key, revision))
+            setResult(true)
+          }
+          if (remaining === 0) { finalize(); return }
+          for (const [id] of assetEntries) {
+            const assetRequest = store.get(`asset:${id}`)
             assetRequest.onsuccess = () => {
-              if (assetRequest.result == null) store.put(value, assetKey)
+              existingAssets.set(id, assetRequest.result)
+              remaining -= 1
+              if (remaining === 0) finalize()
             }
           }
-          store.put({ ...record, revision }, `scene:${key}`)
-          setResult(true)
         }
       })
     },
     async removeSceneIfCurrent(key, revision) {
       return transact((store, setResult) => {
-        const request = store.get(`${REVISION_PREFIX}${key}`)
+        const committedKey = `${COMMITTED_PREFIX}${key}`
+        const request = store.get(committedKey)
         request.onsuccess = () => {
-          if (request.result !== revision) {
+          if ((request.result || 0) >= revision) {
             setResult(false)
             return
           }
           store.delete(`scene:${key}`)
+          store.put(revision, committedKey)
           setResult(true)
         }
+      })
+    },
+    async finishSceneRevision(key, revision, { published = false } = {}) {
+      await transact((store) => {
+        const markerKey = pendingKey(key, revision)
+        if (published) store.put({ key, revision, state: 'published', updatedAt: Date.now() }, markerKey)
+        else store.delete(markerKey)
       })
     },
     async gcSceneAssets(keepKeys = []) {
@@ -141,6 +169,9 @@ export function createIndexedDbSceneKV({ dbName = DEFAULT_DB_NAME } = {}) {
         const referenced = new Set()
         const scenesToDelete = []
         const assetKeys = []
+        const pendingScenes = new Set()
+        const expiredPendingKeys = []
+        const publishedPendingKeys = []
         let removed = 0
         const request = store.openCursor()
         request.onsuccess = () => {
@@ -148,13 +179,17 @@ export function createIndexedDbSceneKV({ dbName = DEFAULT_DB_NAME } = {}) {
           if (cursor) {
             const key = cursor.key
             if (typeof key === 'string' && key.startsWith('scene:')) {
-              if (!keep.has(key)) {
-                scenesToDelete.push(key)
-              } else {
+              if (keep.has(key) || pendingScenes.has(key)) {
                 try {
                   for (const id of collectAssetRefs(JSON.parse(cursor.value.json))) referenced.add(id)
                 } catch {}
-              }
+              } else scenesToDelete.push(key)
+            } else if (typeof key === 'string' && key.startsWith(PENDING_PREFIX)) {
+              const pending = cursor.value
+              if (pending && Date.now() - pending.updatedAt <= PENDING_WRITE_TTL_MS) {
+                pendingScenes.add(`scene:${pending.key}`)
+                if (pending.state === 'published') publishedPendingKeys.push(key)
+              } else expiredPendingKeys.push(key)
             } else if (typeof key === 'string' && key.startsWith('asset:')) {
               assetKeys.push(key)
             }
@@ -162,6 +197,8 @@ export function createIndexedDbSceneKV({ dbName = DEFAULT_DB_NAME } = {}) {
             return
           }
           for (const key of scenesToDelete) store.delete(key)
+          for (const key of expiredPendingKeys) store.delete(key)
+          for (const key of publishedPendingKeys) store.delete(key)
           for (const key of assetKeys) {
             if (!referenced.has(key.slice('asset:'.length))) {
               store.delete(key)

@@ -24,6 +24,7 @@ export const ASSET_REF_PREFIX = 'lixasset:';
 export const COMPRESSED_PREFIX = 'lzs:';
 export const IDB_MARKER_PREFIX = 'idb:';
 const DEFAULT_ASSET_MIN_LENGTH = 1024;
+const PENDING_WRITE_TTL_MS = 60 * 60 * 1000;
 
 // cyrb53 — fast, well-distributed 53-bit string hash. Not cryptographic;
 // collisions only matter within one browser's asset cache and are guarded
@@ -192,6 +193,8 @@ export function createMemoryStorage() {
 export function createMemoryKV() {
     const map = new Map();
     const revisionKey = (key) => `scene-revision:${key}`;
+    const committedRevisionKey = (key) => `scene-committed:${key}`;
+    const pendingKey = (key, revision) => `scene-pending:${key}:${revision}`;
     return {
         async get(key) { return map.get(key); },
         async set(key, value) { map.set(key, value); },
@@ -202,28 +205,52 @@ export function createMemoryKV() {
             const keyForRevision = revisionKey(key);
             const revision = (map.get(keyForRevision) || 0) + 1;
             map.set(keyForRevision, revision);
+            map.set(pendingKey(key, revision), { key, revision, updatedAt: Date.now() });
             return revision;
         },
-        async commitSceneIfCurrent(key, revision, record, assets) {
-            if (map.get(revisionKey(key)) !== revision) return false;
+        async commitSceneIfCurrent(key, revision, record, assets, shouldCommit = () => true) {
+            if (!shouldCommit()) return false;
+            if ((map.get(committedRevisionKey(key)) || 0) >= revision) return false;
             for (const [id, value] of assets) {
                 const assetKey = `asset:${id}`;
                 if (map.get(assetKey) == null) map.set(assetKey, value);
             }
             map.set(`scene:${key}`, { ...record, revision });
+            map.set(committedRevisionKey(key), revision);
+            map.set(pendingKey(key, revision), { key, revision, state: 'committed', updatedAt: Date.now() });
             return true;
         },
         async removeSceneIfCurrent(key, revision) {
-            if (map.get(revisionKey(key)) !== revision) return false;
+            if ((map.get(committedRevisionKey(key)) || 0) >= revision) return false;
             map.delete(`scene:${key}`);
+            map.set(committedRevisionKey(key), revision);
             return true;
+        },
+        async finishSceneRevision(key, revision, { published = false } = {}) {
+            const keyForPending = pendingKey(key, revision);
+            if (published) {
+                map.set(keyForPending, { key, revision, state: 'published', updatedAt: Date.now() });
+            } else map.delete(keyForPending);
         },
         async gcSceneAssets(keepKeys = []) {
             const keep = new Set(keepKeys.map((key) => `scene:${key}`));
             const referenced = new Set();
+            const pendingScenes = new Set();
+            const publishedPendingKeys = [];
+            const now = Date.now();
+            for (const key of Array.from(map.keys())) {
+                if (key.startsWith('scene-pending:')) {
+                    const pending = map.get(key);
+                    if (now - pending.updatedAt <= PENDING_WRITE_TTL_MS) {
+                        pendingScenes.add(`scene:${pending.key}`);
+                        if (pending.state === 'published') publishedPendingKeys.push(key);
+                    }
+                    else map.delete(key);
+                }
+            }
             for (const key of Array.from(map.keys())) {
                 if (!key.startsWith('scene:')) continue;
-                if (!keep.has(key)) {
+                if (!keep.has(key) && !pendingScenes.has(key)) {
                     map.delete(key);
                     continue;
                 }
@@ -231,6 +258,7 @@ export function createMemoryKV() {
                     for (const id of collectAssetRefs(JSON.parse(map.get(key).json))) referenced.add(id);
                 } catch {}
             }
+            for (const key of publishedPendingKeys) map.delete(key);
             let removed = 0;
             for (const key of Array.from(map.keys())) {
                 if (key.startsWith('asset:') && !referenced.has(key.slice('asset:'.length))) {
@@ -278,6 +306,12 @@ export function createLocalSceneStore({
         if (raw.startsWith(COMPRESSED_PREFIX)) return decompress ? decompress(raw.slice(COMPRESSED_PREFIX.length)) : undefined;
         return raw;
     };
+    const readRaw = (raw) => {
+        const scene = decodeStoredScene(raw, decompress);
+        if (!scene) return null;
+        inlineAssets(scene, (id) => decodeAsset(storage.getItem(assetPrefix + id)));
+        return scene;
+    };
 
     return {
         /**
@@ -299,11 +333,9 @@ export function createLocalSceneStore({
             return { skipped: false, bytes: body.length * 2, json };
         },
         read(key) {
-            const scene = decodeStoredScene(storage.getItem(key), decompress);
-            if (!scene) return null;
-            inlineAssets(scene, (id) => decodeAsset(storage.getItem(assetPrefix + id)));
-            return scene;
+            return readRaw(storage.getItem(key));
         },
+        readRaw,
         /** Last persisted snapshot for `key` (comparable form, createdAt stripped). */
         lastJSON(key) { return lastJSON.get(key) ?? null; },
         /** Remember `json` as already persisted under `key` (e.g. after a load). */
@@ -334,9 +366,10 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
     const lastJSON = new Map();
     const lastStorageRevisions = new Map();
     const knownAssets = new Set();
-    const keyGenerations = new Map();
     const fallbackRevisions = new Map();
+    const fallbackCommittedRevisions = new Map();
     const sceneWriteTails = new Map();
+    const activeKeyWrites = new Map();
     let generation = 0;
     let invalidationGeneration = 0;
 
@@ -347,31 +380,31 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
         return revision;
     };
 
+    const finishSceneRevision = async (key, revision, options) => {
+        if (typeof kv.finishSceneRevision === 'function') await kv.finishSceneRevision(key, revision, options);
+    };
+
     const removeSceneIfCurrent = async (key, revision) => {
         if (typeof kv.removeSceneIfCurrent === 'function') return kv.removeSceneIfCurrent(key, revision);
-        if (fallbackRevisions.get(key) !== revision) return false;
+        if ((fallbackCommittedRevisions.get(key) ?? 0) >= revision) return false;
         await kv.delete(`scene:${key}`);
+        fallbackCommittedRevisions.set(key, revision);
         return true;
     };
 
-    const commitSceneIfCurrent = async (key, revision, record, assets) => {
+    const commitSceneIfCurrent = async (key, revision, record, assets, shouldCommit) => {
         if (typeof kv.commitSceneIfCurrent === 'function') {
-            return kv.commitSceneIfCurrent(key, revision, record, assets);
+            return kv.commitSceneIfCurrent(key, revision, record, assets, shouldCommit);
         }
-        if (fallbackRevisions.get(key) !== revision) return false;
+        if ((fallbackCommittedRevisions.get(key) ?? 0) >= revision || (shouldCommit && !shouldCommit())) return false;
         for (const [id, value] of assets) {
             const assetKey = `asset:${id}`;
             // eslint-disable-next-line no-await-in-loop
             if ((await kv.get(assetKey)) == null) await kv.set(assetKey, value);
         }
         await kv.set(`scene:${key}`, record);
+        fallbackCommittedRevisions.set(key, revision);
         return true;
-    };
-
-    const nextKeyGeneration = (key) => {
-        const keyGeneration = (keyGenerations.get(key) ?? 0) + 1;
-        keyGenerations.set(key, keyGeneration);
-        return keyGeneration;
     };
 
     const enqueueSceneWrite = (key, operation) => {
@@ -388,9 +421,9 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
     return {
         get generation() { return generation; },
         bumpGeneration() { generation += 1; invalidationGeneration += 1; return generation; },
-        async write(key, scene, json = JSON.stringify(scene)) {
+        async write(key, scene, json = JSON.stringify(scene), options = {}) {
             const comparable = comparableSceneJSON(json);
-            if (lastJSON.get(key) === comparable) {
+            if (lastJSON.get(key) === comparable && !activeKeyWrites.has(key)) {
                 const canConfirmRevision = typeof kv.getSceneRevision === 'function'
                     && lastStorageRevisions.has(key);
                 if (!canConfirmRevision || await kv.getSceneRevision(key) === lastStorageRevisions.get(key)) {
@@ -398,43 +431,54 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
                 }
             }
             const myGeneration = ++generation;
-            const myKeyGeneration = nextKeyGeneration(key);
             const myInvalidationGeneration = invalidationGeneration;
-            const storageRevision = await reserveSceneRevision(key);
-            const { scene: stripped, assets } = extractInlineAssets(scene, { minLength: assetMinLength });
-            for (const [id, value] of assets) {
-                if (knownAssets.has(id)) continue;
-                // eslint-disable-next-line no-await-in-loop
-                if ((await kv.get(`asset:${id}`)) != null) knownAssets.add(id);
-            }
-            const body = assets.size ? JSON.stringify(stripped) : json;
-            const savedAt = now();
-            const committed = await enqueueSceneWrite(key, async () => {
-                if (myInvalidationGeneration !== invalidationGeneration
-                    || keyGenerations.get(key) !== myKeyGeneration) return false;
-                const didCommit = await commitSceneIfCurrent(
-                    key,
-                    storageRevision,
-                    { json: body, savedAt, bytes: body.length },
-                    assets,
-                );
-                if (didCommit) {
-                    for (const id of assets.keys()) knownAssets.add(id);
-                    lastJSON.set(key, comparable);
-                    lastStorageRevisions.set(key, storageRevision);
+            activeKeyWrites.set(key, (activeKeyWrites.get(key) ?? 0) + 1);
+            let storageRevision;
+            try {
+                storageRevision = await reserveSceneRevision(key);
+                const { scene: stripped, assets } = extractInlineAssets(scene, { minLength: assetMinLength });
+                for (const [id, value] of assets) {
+                    if (knownAssets.has(id)) continue;
+                    // eslint-disable-next-line no-await-in-loop
+                    if ((await kv.get(`asset:${id}`)) != null) knownAssets.add(id);
                 }
-                return didCommit;
-            });
-            return {
-                skipped: false,
-                bytes: body.length,
-                json,
-                savedAt,
-                generation: myGeneration,
-                stale: !committed
-                    || myInvalidationGeneration !== invalidationGeneration
-                    || keyGenerations.get(key) !== myKeyGeneration,
-            };
+                const body = assets.size ? JSON.stringify(stripped) : json;
+                const savedAt = now();
+                const committed = await enqueueSceneWrite(key, async () => {
+                    if (myInvalidationGeneration !== invalidationGeneration) return false;
+                    const didCommit = await commitSceneIfCurrent(
+                        key,
+                        storageRevision,
+                        {
+                            json: body,
+                            savedAt,
+                            bytes: body.length,
+                            acknowledgedFallbackId: options.acknowledgedFallbackId ?? null,
+                        },
+                        assets,
+                        () => myInvalidationGeneration === invalidationGeneration,
+                    );
+                    if (didCommit) {
+                        for (const id of assets.keys()) knownAssets.add(id);
+                        lastJSON.set(key, comparable);
+                        lastStorageRevisions.set(key, storageRevision);
+                    }
+                    return didCommit;
+                });
+                const stale = !committed
+                    || myInvalidationGeneration !== invalidationGeneration;
+                if (!committed || !options.holdForPublication) await finishSceneRevision(key, storageRevision);
+                return { skipped: false, bytes: body.length, json, savedAt, generation: myGeneration, revision: storageRevision, stale };
+            } catch (error) {
+                if (storageRevision !== undefined) {
+                    try { await finishSceneRevision(key, storageRevision); } catch {}
+                }
+                throw error;
+            } finally {
+                const active = (activeKeyWrites.get(key) ?? 1) - 1;
+                if (active > 0) activeKeyWrites.set(key, active);
+                else activeKeyWrites.delete(key);
+            }
         },
         async read(key) {
             const record = await kv.get(`scene:${key}`);
@@ -455,20 +499,25 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
                 savedAt: record.savedAt || 0,
                 bytes: record.bytes || record.json.length,
                 revision: record.revision,
+                acknowledgedFallbackId: record.acknowledgedFallbackId ?? null,
             };
         },
         async remove(key) {
             lastJSON.delete(key);
             lastStorageRevisions.delete(key);
-            const myKeyGeneration = nextKeyGeneration(key);
             const myRevision = await reserveSceneRevision(key);
-            await enqueueSceneWrite(key, async () => {
-                if (keyGenerations.get(key) !== myKeyGeneration) return;
-                await removeSceneIfCurrent(key, myRevision);
-                lastJSON.delete(key);
-            });
+            try {
+                await enqueueSceneWrite(key, async () => {
+                    await removeSceneIfCurrent(key, myRevision);
+                    lastJSON.delete(key);
+                });
+            } finally {
+                try { await finishSceneRevision(key, myRevision); } catch {}
+            }
         },
         lastJSON(key) { return lastJSON.get(key) ?? null; },
+        hasPendingWrite(key) { return activeKeyWrites.has(key); },
+        async finishWrite(key, revision, options) { await finishSceneRevision(key, revision, options); },
         remember(key, json, storageRevision) {
             lastJSON.set(key, comparableSceneJSON(json));
             if (Number.isSafeInteger(storageRevision)) lastStorageRevisions.set(key, storageRevision);

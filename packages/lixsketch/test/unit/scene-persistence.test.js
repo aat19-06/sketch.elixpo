@@ -320,6 +320,82 @@ describe('ScenePersistence', () => {
         expect((await firstStore.read('shared')).scene).toEqual(first)
     })
 
+    it('allows an older prepared write to commit when a newer preparation fails', async () => {
+        const kv = persistence.createMemoryKV()
+        const originalGet = kv.get.bind(kv)
+        let oldLookupStarted
+        let releaseOldLookup
+        const oldStarted = new Promise((resolve) => { oldLookupStarted = resolve })
+        const oldGate = new Promise((resolve) => { releaseOldLookup = resolve })
+        let assetLookups = 0
+        const failure = new Error('newer asset lookup failed')
+        kv.get = async (key) => {
+            if (key.startsWith('asset:')) {
+                assetLookups += 1
+                if (assetLookups === 1) {
+                    oldLookupStarted()
+                    await oldGate
+                } else if (assetLookups === 2) throw failure
+            }
+            return originalGet(key)
+        }
+        const store = persistence.createAsyncSceneStore({ kv })
+        const older = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
+        const newer = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1501, seed: 99 })
+
+        const olderWrite = store.write('shared', older)
+        await oldStarted
+        await expect(store.write('shared', newer)).rejects.toBe(failure)
+        releaseOldLookup()
+
+        const olderResult = await olderWrite
+        expect(olderResult.stale).toBe(false)
+        expect((await store.read('shared')).scene).toEqual(older)
+        expect((await kv.keys()).some((key) => key.startsWith('scene-pending:'))).toBe(false)
+    })
+
+    it('does not let an older write resurrect a scene after a newer deletion', async () => {
+        const { kv, assetLookupStarted, releaseAssetLookup } = createDeferredAssetKV()
+        const store = persistence.createAsyncSceneStore({ kv })
+        const older = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
+
+        const olderWrite = store.write('shared', older)
+        await assetLookupStarted
+        await store.remove('shared')
+        releaseAssetLookup()
+
+        expect((await olderWrite).stale).toBe(true)
+        expect(await store.read('shared')).toBeNull()
+        expect((await kv.keys()).some((key) => key.startsWith('scene-pending:'))).toBe(false)
+    })
+
+    it('keeps a committed scene and its assets during GC until its pointer is published', async () => {
+        const kv = persistence.createMemoryKV()
+        const store = persistence.createAsyncSceneStore({ kv })
+        const scene = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
+
+        const result = await store.write('shared', scene, undefined, { holdForPublication: true })
+        expect((await store.gc([]))).toBe(0)
+        expect((await store.read('shared')).scene).toEqual(scene)
+
+        await store.finishWrite('shared', result.revision)
+        expect(await store.gc([])).toBe(1)
+        expect(await store.read('shared')).toBeNull()
+    })
+
+    it('expires abandoned pending-write metadata during GC', async () => {
+        const kv = persistence.createMemoryKV()
+        const store = persistence.createAsyncSceneStore({ kv })
+        const scene = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        const result = await store.write('abandoned', scene, undefined, { holdForPublication: true })
+        const pendingKey = (await kv.keys()).find((key) => key.startsWith('scene-pending:abandoned:'))
+        kv._map.set(pendingKey, { key: 'abandoned', revision: result.revision, state: 'committed', updatedAt: 0 })
+
+        await store.gc([])
+        expect(await store.read('abandoned')).toBeNull()
+        expect((await kv.keys()).some((key) => key.startsWith('scene-pending:abandoned:'))).toBe(false)
+    })
+
     it('invalidates a write waiting behind another commit after bumpGeneration', async () => {
         const kv = persistence.createMemoryKV()
         const commit = kv.commitSceneIfCurrent.bind(kv)
