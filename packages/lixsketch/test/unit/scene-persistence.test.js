@@ -228,6 +228,79 @@ describe('ScenePersistence', () => {
         const pending = store.write('a', buildSyntheticScene({ total: 5, inlineImages: 0 }))
         store.bumpGeneration() // e.g. a synchronous unload flush happened
         expect((await pending).stale).toBe(true)
+        expect(await store.read('a')).toBeNull()
+    })
+
+    it('does not let an older async write overwrite a newer snapshot', async () => {
+        const values = new Map()
+        let releaseAssetLookup
+        let notifyAssetLookupStarted
+        const assetLookupStarted = new Promise((resolve) => { notifyAssetLookupStarted = resolve })
+        const delayedAssetLookup = new Promise((resolve) => { releaseAssetLookup = resolve })
+        let delayed = false
+        const kv = {
+            async get(key) {
+                if (key.startsWith('asset:') && !delayed) {
+                    delayed = true
+                    notifyAssetLookupStarted()
+                    await delayedAssetLookup
+                }
+                return values.get(key)
+            },
+            async set(key, value) { values.set(key, value) },
+            async delete(key) { values.delete(key) },
+            async keys() { return Array.from(values.keys()) },
+        }
+        const store = persistence.createAsyncSceneStore({ kv })
+        const older = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
+        older.name = 'Older snapshot'
+        const newer = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        newer.name = 'Newer snapshot'
+
+        const olderWrite = store.write('shared', older)
+        await assetLookupStarted
+        const newerResult = await store.write('shared', newer)
+        expect(newerResult.stale).toBe(false)
+
+        releaseAssetLookup()
+        const olderResult = await olderWrite
+        expect(olderResult.stale).toBe(true)
+        expect((await store.read('shared')).scene).toEqual(newer)
+    })
+
+    it('allows a later scene write after a scene record commit rejects', async () => {
+        const kv = persistence.createMemoryKV()
+        const set = kv.set.bind(kv)
+        const failure = new Error('scene record write failed')
+        let failNextSceneWrite = true
+        kv.set = async (key, value) => {
+            if (key.startsWith('scene:') && failNextSceneWrite) {
+                failNextSceneWrite = false
+                throw failure
+            }
+            return set(key, value)
+        }
+        const store = persistence.createAsyncSceneStore({ kv })
+        const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        const second = buildSyntheticScene({ total: 1, inlineImages: 0, seed: 99 })
+        second.name = 'After failed write'
+
+        await expect(store.write('a', first)).rejects.toBe(failure)
+        const result = await store.write('a', second)
+
+        expect(result.stale).toBe(false)
+        expect((await store.read('a')).scene).toEqual(second)
+    })
+
+    it('commits writes to different scene keys independently', async () => {
+        const store = persistence.createAsyncSceneStore({ kv: persistence.createMemoryKV() })
+        const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        const second = buildSyntheticScene({ total: 1, inlineImages: 0, seed: 99 })
+
+        await Promise.all([store.write('first', first), store.write('second', second)])
+
+        expect((await store.read('first')).scene).toEqual(first)
+        expect((await store.read('second')).scene).toEqual(second)
     })
 
     it('dirty tracker only reports changes made after the saved version', () => {

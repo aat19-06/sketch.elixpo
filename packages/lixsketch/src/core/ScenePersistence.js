@@ -289,15 +289,32 @@ export function createLocalSceneStore({
 export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_LENGTH, now = () => Date.now() } = {}) {
     const lastJSON = new Map();
     const knownAssets = new Set();
+    const committedRevisions = new Map();
+    const sceneWriteTails = new Map();
     let generation = 0;
+    let invalidationGeneration = 0;
+    let revision = 0;
+
+    const enqueueSceneWrite = (key, operation) => {
+        const previous = sceneWriteTails.get(key) ?? Promise.resolve();
+        const result = previous.then(operation);
+        const tail = result.then(() => undefined, () => undefined);
+        sceneWriteTails.set(key, tail);
+        tail.then(() => {
+            if (sceneWriteTails.get(key) === tail) sceneWriteTails.delete(key);
+        });
+        return result;
+    };
 
     return {
         get generation() { return generation; },
-        bumpGeneration() { generation += 1; return generation; },
+        bumpGeneration() { generation += 1; invalidationGeneration += 1; return generation; },
         async write(key, scene, json = JSON.stringify(scene)) {
             const comparable = comparableSceneJSON(json);
             if (lastJSON.get(key) === comparable) return { skipped: true, bytes: 0, json, generation };
             const myGeneration = ++generation;
+            const myRevision = ++revision;
+            const myInvalidationGeneration = invalidationGeneration;
             const { scene: stripped, assets } = extractInlineAssets(scene, { minLength: assetMinLength });
             for (const [id, value] of assets) {
                 if (knownAssets.has(id)) continue;
@@ -307,9 +324,22 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
             }
             const body = assets.size ? JSON.stringify(stripped) : json;
             const savedAt = now();
-            await kv.set(`scene:${key}`, { json: body, savedAt, bytes: body.length });
-            lastJSON.set(key, comparable);
-            return { skipped: false, bytes: body.length, json, savedAt, generation: myGeneration, stale: myGeneration !== generation };
+            const committed = await enqueueSceneWrite(key, async () => {
+                if (myInvalidationGeneration !== invalidationGeneration
+                    || (committedRevisions.get(key) ?? 0) > myRevision) return false;
+                await kv.set(`scene:${key}`, { json: body, savedAt, bytes: body.length });
+                committedRevisions.set(key, myRevision);
+                lastJSON.set(key, comparable);
+                return true;
+            });
+            return {
+                skipped: false,
+                bytes: body.length,
+                json,
+                savedAt,
+                generation: myGeneration,
+                stale: !committed || myGeneration !== generation,
+            };
         },
         async read(key) {
             const record = await kv.get(`scene:${key}`);
@@ -326,7 +356,15 @@ export function createAsyncSceneStore({ kv, assetMinLength = DEFAULT_ASSET_MIN_L
             inlineAssets(scene, (id) => values.get(id));
             return { scene, savedAt: record.savedAt || 0, bytes: record.bytes || record.json.length };
         },
-        async remove(key) { lastJSON.delete(key); await kv.delete(`scene:${key}`); },
+        async remove(key) {
+            lastJSON.delete(key);
+            const myRevision = ++revision;
+            await enqueueSceneWrite(key, async () => {
+                await kv.delete(`scene:${key}`);
+                committedRevisions.set(key, myRevision);
+                lastJSON.delete(key);
+            });
+        },
         lastJSON(key) { return lastJSON.get(key) ?? null; },
         remember(key, json) { lastJSON.set(key, comparableSceneJSON(json)); },
         forget(key) { lastJSON.delete(key); },
