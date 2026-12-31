@@ -20,50 +20,14 @@ import {
   createAsyncSceneStore,
   createLocalSceneStore,
 } from '@elixpo/lixsketch/src/core/ScenePersistence.js'
+import { createIndexedDbSceneKV } from './indexedDbSceneKV'
 import { removeSyncedScenes } from '@/utils/localSceneSync'
 
-const DB_NAME = 'lixsketch-local'
-const STORE_NAME = 'kv'
 const ASSET_PREFIX = 'lixsketch-asset-'
 
 let _syncStore = null
 let _asyncStore = null
 let _asyncUnavailable = false
-
-function openIndexedDbKV() {
-  if (typeof indexedDB === 'undefined') return null
-  let dbPromise = null
-  const db = () => {
-    if (!dbPromise) {
-      dbPromise = new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, 1)
-        request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME)
-        request.onsuccess = () => resolve(request.result)
-        request.onerror = () => reject(request.error)
-        request.onblocked = () => reject(new Error('IndexedDB open blocked'))
-      })
-      dbPromise.catch(() => { _asyncUnavailable = true })
-    }
-    return dbPromise
-  }
-  const run = async (mode, fn) => {
-    const database = await db()
-    return new Promise((resolve, reject) => {
-      const tx = database.transaction(STORE_NAME, mode)
-      const store = tx.objectStore(STORE_NAME)
-      const request = fn(store)
-      tx.oncomplete = () => resolve(request?.result)
-      tx.onerror = () => reject(tx.error)
-      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'))
-    })
-  }
-  return {
-    get: (key) => run('readonly', (s) => s.get(key)),
-    set: (key, value) => run('readwrite', (s) => s.put(value, key)),
-    delete: (key) => run('readwrite', (s) => s.delete(key)),
-    keys: async () => (await run('readonly', (s) => s.getAllKeys())) || [],
-  }
-}
 
 function getSyncStore() {
   if (!_syncStore) {
@@ -80,7 +44,7 @@ function getSyncStore() {
 function getAsyncStore() {
   if (_asyncUnavailable) return null
   if (!_asyncStore) {
-    const kv = openIndexedDbKV()
+    const kv = typeof indexedDB === 'undefined' ? null : createIndexedDbSceneKV()
     if (!kv) { _asyncUnavailable = true; return null }
     _asyncStore = createAsyncSceneStore({ kv })
   }
@@ -114,6 +78,12 @@ export async function saveSceneLocal(key, scene, json = JSON.stringify(scene)) {
     try {
       const result = await asyncStore.write(key, scene, json)
       if (!result.skipped && !result.stale) {
+        // A synchronous unload flush in another tab can update this shared
+        // pointer while the IndexedDB write is in flight. Do not replace it
+        // with a pointer to the older async snapshot.
+        if (localStorage.getItem(key) !== pointer) {
+          return { ...result, stale: true, via: 'indexeddb' }
+        }
         setPointer(key, `${IDB_MARKER_PREFIX}${result.savedAt}:${result.bytes}`)
       }
       return { ...result, via: 'indexeddb' }
@@ -164,7 +134,7 @@ export async function readSceneLocal(key) {
     try {
       const record = await asyncStore.read(key)
       if (!record) return null
-      asyncStore.remember(key, JSON.stringify(record.scene))
+      asyncStore.remember(key, JSON.stringify(record.scene), record.revision)
       return { scene: record.scene, savedAt: record.savedAt, source: 'indexeddb' }
     } catch (err) {
       console.warn('[AutoSave] IndexedDB read failed:', err)

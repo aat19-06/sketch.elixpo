@@ -27,6 +27,24 @@ function fixture(name) {
     return JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8'))
 }
 
+function createDeferredAssetKV(kv = persistence.createMemoryKV()) {
+    const get = kv.get.bind(kv)
+    let releaseAssetLookup
+    let notifyAssetLookupStarted
+    const assetLookupStarted = new Promise((resolve) => { notifyAssetLookupStarted = resolve })
+    const delayedAssetLookup = new Promise((resolve) => { releaseAssetLookup = resolve })
+    let delayed = false
+    kv.get = async (key) => {
+        if (key.startsWith('asset:') && !delayed) {
+            delayed = true
+            notifyAssetLookupStarted()
+            await delayedAssetLookup
+        }
+        return get(key)
+    }
+    return { kv, assetLookupStarted, releaseAssetLookup }
+}
+
 function withoutCreatedAt(scene) {
     const { createdAt: _createdAt, ...rest } = scene
     return rest
@@ -232,25 +250,7 @@ describe('ScenePersistence', () => {
     })
 
     it('does not let an older async write overwrite a newer snapshot', async () => {
-        const values = new Map()
-        let releaseAssetLookup
-        let notifyAssetLookupStarted
-        const assetLookupStarted = new Promise((resolve) => { notifyAssetLookupStarted = resolve })
-        const delayedAssetLookup = new Promise((resolve) => { releaseAssetLookup = resolve })
-        let delayed = false
-        const kv = {
-            async get(key) {
-                if (key.startsWith('asset:') && !delayed) {
-                    delayed = true
-                    notifyAssetLookupStarted()
-                    await delayedAssetLookup
-                }
-                return values.get(key)
-            },
-            async set(key, value) { values.set(key, value) },
-            async delete(key) { values.delete(key) },
-            async keys() { return Array.from(values.keys()) },
-        }
+        const { kv, assetLookupStarted, releaseAssetLookup } = createDeferredAssetKV()
         const store = persistence.createAsyncSceneStore({ kv })
         const older = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
         older.name = 'Older snapshot'
@@ -268,17 +268,101 @@ describe('ScenePersistence', () => {
         expect((await store.read('shared')).scene).toEqual(newer)
     })
 
+    it('does not let an older write from another store instance overwrite a newer snapshot', async () => {
+        const { kv, assetLookupStarted, releaseAssetLookup } = createDeferredAssetKV()
+        const olderStore = persistence.createAsyncSceneStore({ kv })
+        const newerStore = persistence.createAsyncSceneStore({ kv })
+        const older = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
+        older.name = 'Older snapshot'
+        const newer = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        newer.name = 'Newer snapshot'
+
+        const olderWrite = olderStore.write('shared', older)
+        await assetLookupStarted
+        const newerResult = await newerStore.write('shared', newer)
+        expect(newerResult.stale).toBe(false)
+
+        releaseAssetLookup()
+        const olderResult = await olderWrite
+        expect(olderResult.stale).toBe(true)
+        expect((await newerStore.read('shared')).scene).toEqual(newer)
+    })
+
+    it('does not stale a write when another key is written', async () => {
+        const store = persistence.createAsyncSceneStore({ kv: persistence.createMemoryKV() })
+        const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        const second = buildSyntheticScene({ total: 1, inlineImages: 0, seed: 99 })
+
+        const [firstResult, secondResult] = await Promise.all([
+            store.write('first', first),
+            store.write('second', second),
+        ])
+
+        expect(firstResult.stale).toBe(false)
+        expect(secondResult.stale).toBe(false)
+        expect((await store.read('first')).scene).toEqual(first)
+        expect((await store.read('second')).scene).toEqual(second)
+    })
+
+    it('does not skip an unchanged snapshot after another store replaces it', async () => {
+        const kv = persistence.createMemoryKV()
+        const firstStore = persistence.createAsyncSceneStore({ kv })
+        const secondStore = persistence.createAsyncSceneStore({ kv })
+        const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        const second = buildSyntheticScene({ total: 1, inlineImages: 0, seed: 99 })
+
+        await firstStore.write('shared', first)
+        await secondStore.write('shared', second)
+        const result = await firstStore.write('shared', first)
+
+        expect(result.skipped).toBe(false)
+        expect(result.stale).toBe(false)
+        expect((await firstStore.read('shared')).scene).toEqual(first)
+    })
+
+    it('invalidates a write waiting behind another commit after bumpGeneration', async () => {
+        const kv = persistence.createMemoryKV()
+        const commit = kv.commitSceneIfCurrent.bind(kv)
+        let releaseCommit
+        let notifyCommitStarted
+        const commitStarted = new Promise((resolve) => { notifyCommitStarted = resolve })
+        const blockedCommit = new Promise((resolve) => { releaseCommit = resolve })
+        let blockNextCommit = true
+        kv.commitSceneIfCurrent = async (...args) => {
+            if (blockNextCommit) {
+                blockNextCommit = false
+                notifyCommitStarted()
+                await blockedCommit
+            }
+            return commit(...args)
+        }
+        const store = persistence.createAsyncSceneStore({ kv })
+        const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
+        const second = buildSyntheticScene({ total: 1, inlineImages: 0, seed: 99 })
+
+        const firstWrite = store.write('shared', first)
+        await commitStarted
+        const secondWrite = store.write('shared', second)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        store.bumpGeneration()
+        releaseCommit()
+
+        expect((await firstWrite).stale).toBe(true)
+        expect((await secondWrite).stale).toBe(true)
+        expect(await store.read('shared')).toBeNull()
+    })
+
     it('allows a later scene write after a scene record commit rejects', async () => {
         const kv = persistence.createMemoryKV()
-        const set = kv.set.bind(kv)
+        const commit = kv.commitSceneIfCurrent.bind(kv)
         const failure = new Error('scene record write failed')
         let failNextSceneWrite = true
-        kv.set = async (key, value) => {
-            if (key.startsWith('scene:') && failNextSceneWrite) {
+        kv.commitSceneIfCurrent = async (...args) => {
+            if (failNextSceneWrite) {
                 failNextSceneWrite = false
                 throw failure
             }
-            return set(key, value)
+            return commit(...args)
         }
         const store = persistence.createAsyncSceneStore({ kv })
         const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
@@ -292,15 +376,18 @@ describe('ScenePersistence', () => {
         expect((await store.read('a')).scene).toEqual(second)
     })
 
-    it('commits writes to different scene keys independently', async () => {
-        const store = persistence.createAsyncSceneStore({ kv: persistence.createMemoryKV() })
-        const first = buildSyntheticScene({ total: 1, inlineImages: 0 })
-        const second = buildSyntheticScene({ total: 1, inlineImages: 0, seed: 99 })
+    it('keeps extracted assets when garbage collection overlaps scene preparation', async () => {
+        const { kv, assetLookupStarted, releaseAssetLookup } = createDeferredAssetKV()
+        const store = persistence.createAsyncSceneStore({ kv })
+        const scene = buildSyntheticScene({ total: 1, inlineImages: 1, inlineImageBytes: 1500 })
 
-        await Promise.all([store.write('first', first), store.write('second', second)])
+        const write = store.write('shared', scene)
+        await assetLookupStarted
+        expect(await store.gc(['shared'])).toBe(0)
+        releaseAssetLookup()
+        expect((await write).stale).toBe(false)
 
-        expect((await store.read('first')).scene).toEqual(first)
-        expect((await store.read('second')).scene).toEqual(second)
+        expect((await store.read('shared')).scene).toEqual(scene)
     })
 
     it('dirty tracker only reports changes made after the saved version', () => {
