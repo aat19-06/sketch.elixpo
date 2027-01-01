@@ -1,4 +1,5 @@
 import { actorOwnsScene, resolveWorkspaceActor } from './workspaceAuth';
+import { deleteCloudinaryFolder, runScheduledSceneCleanup } from './sceneCleanup';
 export { RoomDurableObject } from './RoomDurableObject';
 
 export interface Env {
@@ -129,10 +130,6 @@ export default {
       return handleSceneList(request, env);
     }
 
-    if (url.pathname === '/api/scenes/cleanup' && request.method === 'POST') {
-      return handleSceneCleanup(request, env);
-    }
-
     // --- Image routes ---
 
     if (url.pathname === '/api/images/sign' && request.method === 'POST') {
@@ -173,28 +170,9 @@ export default {
 
   // Scheduled cleanup: runs via Cloudflare Cron Trigger (e.g. daily)
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil((async () => {
-      try {
-        const staleScenes = await env.DB.prepare(
-          `SELECT id, session_id FROM scenes
-           WHERE last_accessed_at < datetime('now', '-1 month')
-              OR (last_accessed_at IS NULL AND created_at < datetime('now', '-1 month'))`
-        ).all<{ id: string; session_id: string }>();
-
-        if (!staleScenes.results || staleScenes.results.length === 0) return;
-
-        for (const scene of staleScenes.results) {
-          try {
-            await deleteCloudinaryFolder(scene.session_id, env);
-          } catch {}
-          await env.DB.prepare(`DELETE FROM image_assets WHERE session_id = ?`).bind(scene.session_id).run();
-          await env.DB.prepare(`DELETE FROM scenes WHERE id = ?`).bind(scene.id).run();
-        }
-        console.log(`[Scheduled Cleanup] Deleted ${staleScenes.results.length} stale workspaces`);
-      } catch (err) {
-        console.error('[Scheduled Cleanup] Error:', err);
-      }
-    })());
+    ctx.waitUntil(runScheduledSceneCleanup(env).catch((err) => {
+      console.error('[Scheduled Cleanup] Error:', err);
+    }));
   },
 };
 
@@ -652,79 +630,6 @@ async function handleSceneList(request: Request, env: Env): Promise<Response> {
   } catch (err) {
     return json({ error: 'Failed to list workspaces' }, 500);
   }
-}
-
-// =============================================================================
-// Workspace Cleanup Handler (delete stale workspaces > 1 month)
-// =============================================================================
-
-async function handleSceneCleanup(request: Request, env: Env): Promise<Response> {
-  try {
-    // Find scenes not accessed in over 1 month
-    const staleScenes = await env.DB.prepare(
-      `SELECT id, session_id FROM scenes
-       WHERE last_accessed_at < datetime('now', '-1 month')
-          OR (last_accessed_at IS NULL AND created_at < datetime('now', '-1 month'))`
-    ).all<{ id: string; session_id: string }>();
-
-    if (!staleScenes.results || staleScenes.results.length === 0) {
-      return json({ deleted: 0, message: 'No stale workspaces found' });
-    }
-
-    const deletedSessionIds: string[] = [];
-
-    for (const scene of staleScenes.results) {
-      // Delete Cloudinary folder for this session
-      try {
-        await deleteCloudinaryFolder(scene.session_id, env);
-      } catch (err) {
-        console.error(`[Cleanup] Failed to delete Cloudinary folder for ${scene.session_id}:`, err);
-      }
-
-      // Delete from DB (cascade deletes scene_permissions)
-      await env.DB.prepare(`DELETE FROM scenes WHERE id = ?`).bind(scene.id).run();
-      await env.DB.prepare(`DELETE FROM image_assets WHERE session_id = ?`).bind(scene.session_id).run();
-      deletedSessionIds.push(scene.session_id);
-    }
-
-    return json({
-      deleted: deletedSessionIds.length,
-      sessionIds: deletedSessionIds,
-    });
-  } catch (err) {
-    return json({ error: 'Failed to cleanup workspaces' }, 500);
-  }
-}
-
-async function deleteCloudinaryFolder(sessionId: string, env: Env): Promise<void> {
-  const cloudName = 'elixpo';
-  const timestamp = Math.floor(Date.now() / 1000);
-  const folder = `lixsketch/${sessionId}`;
-
-  // Delete all resources in the folder
-  const deleteParams = `prefix=${folder}&timestamp=${timestamp}`;
-  const signature = await cloudinarySign(deleteParams, env.CLOUDINARY_SECRET);
-
-  await fetch(
-    `https://api.cloudinary.com/v1_1/${cloudName}/resources/image/upload?prefix=${encodeURIComponent(folder)}`,
-    {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Basic ${btoa(`${env.CLOUDINARY_KEY}:${env.CLOUDINARY_SECRET}`)}`,
-      },
-    }
-  );
-
-  // Also try to delete the folder itself
-  await fetch(
-    `https://api.cloudinary.com/v1_1/${cloudName}/folders/${encodeURIComponent(folder)}`,
-    {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Basic ${btoa(`${env.CLOUDINARY_KEY}:${env.CLOUDINARY_SECRET}`)}`,
-      },
-    }
-  );
 }
 
 // =============================================================================
