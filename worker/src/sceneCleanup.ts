@@ -122,25 +122,58 @@ export async function deleteCloudinaryFolder(
 
   const folderPath = folder.split('/').map(encodeURIComponent).join('/');
   const folderUrl = `https://api.cloudinary.com/v1_1/${CLOUDINARY_NAME}/folders/${folderPath}`;
-  const folderLookup = await fetchImpl(
-    folderUrl,
-    {
+  const searchUrl = new URL(`https://api.cloudinary.com/v1_1/${CLOUDINARY_NAME}/folders/search`);
+  searchUrl.searchParams.set('expression', `path=${folder}`);
+  searchUrl.searchParams.set('max_results', '500');
+  let searchCursor: string | undefined;
+  const seenCursors = new Set<string>();
+  let folderExists = false;
+  let totalFolders: number | undefined;
+  let foldersRead = 0;
+
+  do {
+    if (searchCursor) searchUrl.searchParams.set('next_cursor', searchCursor);
+    const folderLookup = await fetchImpl(searchUrl, {
       method: 'GET',
-      headers: {
-        Authorization: authorization,
-      },
+      headers: { Authorization: authorization },
+    });
+    const folderLookupBody = await readCloudinaryResponse(folderLookup, 'folder lookup');
+    if (
+      !Array.isArray(folderLookupBody.folders) ||
+      typeof folderLookupBody.total_count !== 'number' ||
+      !Number.isInteger(folderLookupBody.total_count) ||
+      folderLookupBody.total_count < 0
+    ) {
+      throw new Error('Cloudinary folder lookup returned an invalid result');
     }
-  );
+    if (totalFolders !== undefined && totalFolders !== folderLookupBody.total_count) {
+      throw new Error('Cloudinary folder lookup returned an inconsistent total count');
+    }
+    totalFolders = folderLookupBody.total_count;
+    foldersRead += folderLookupBody.folders.length;
 
-  if (folderLookup.status === 404) {
-    if (await isCloudinaryFolderNotFound(folderLookup)) return;
-    throw new Error('Cloudinary folder lookup returned an unverified not-found response');
-  }
+    for (const result of folderLookupBody.folders) {
+      if (!result || typeof result !== 'object' || Array.isArray(result) || typeof result.path !== 'string') {
+        throw new Error('Cloudinary folder lookup returned an invalid folder');
+      }
+      if (result.path === folder) folderExists = true;
+    }
 
-  const folderLookupBody = await readCloudinaryResponse(folderLookup, 'folder lookup');
-  if (!Array.isArray(folderLookupBody.folders)) {
-    throw new Error('Cloudinary folder lookup returned an invalid result');
+    const next = folderLookupBody.next_cursor;
+    if (next === undefined || next === null || next === '') {
+      searchCursor = undefined;
+    } else if (typeof next !== 'string' || seenCursors.has(next)) {
+      throw new Error('Cloudinary folder lookup returned an invalid cursor');
+    } else {
+      seenCursors.add(next);
+      searchCursor = next;
+    }
+  } while (searchCursor);
+
+  if (foldersRead !== totalFolders) {
+    throw new Error('Cloudinary folder lookup did not return every matching folder');
   }
+  if (!folderExists) return;
 
   const folderResponse = await fetchImpl(folderUrl, {
     method: 'DELETE',
@@ -150,21 +183,6 @@ export async function deleteCloudinaryFolder(
   if (!Array.isArray(folderBody.deleted) || !folderBody.deleted.includes(folder)) {
     throw new Error('Cloudinary did not confirm folder deletion');
   }
-}
-
-async function isCloudinaryFolderNotFound(response: Response): Promise<boolean> {
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    throw new Error('Cloudinary folder lookup returned invalid JSON');
-  }
-
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
-  const error = (body as CloudinaryResponse).error;
-  if (!error || typeof error !== 'object' || Array.isArray(error)) return false;
-  const message = (error as CloudinaryResponse).message;
-  return typeof message === 'string' && message.trim().length > 0;
 }
 
 async function readCloudinaryResponse(

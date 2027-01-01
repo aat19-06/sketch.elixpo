@@ -79,7 +79,12 @@ function successfulCloudinaryFetch() {
     if (url.pathname.includes('/resources/')) {
       return response({ deleted: { 'lixsketch/session-1/image': 'deleted' }, partial: false })
     }
-    if (init.method === 'GET') return response({ folders: [] })
+    if (url.pathname.endsWith('/folders/search')) {
+      return response({
+        total_count: 1,
+        folders: [{ path: 'lixsketch/session-1' }],
+      })
+    }
     return response({ deleted: ['lixsketch/session-1'] })
   }
 }
@@ -102,7 +107,12 @@ test('successful Cloudinary deletion is followed by batched D1 cleanup', async (
     if (url.pathname.includes('/resources/')) {
       return response({ deleted: {}, partial: false })
     }
-    if (init.method === 'GET') return response({ folders: [] })
+    if (url.pathname.endsWith('/folders/search')) {
+      return response({
+        total_count: 1,
+        folders: [{ path: 'lixsketch/session-1' }],
+      })
+    }
     return response({ deleted: ['lixsketch/session-1'] })
   }
 
@@ -116,6 +126,8 @@ test('successful Cloudinary deletion is followed by batched D1 cleanup', async (
   assert.equal(new URLSearchParams(calls[0].init.body).get('prefix'), 'lixsketch/session-1/')
   assert.equal(new URLSearchParams(calls[1].init.body).get('next_cursor'), 'cursor-2')
   assert.equal(calls[2].init.method, 'GET')
+  assert.match(calls[2].url.pathname, /\/folders\/search$/)
+  assert.equal(calls[2].url.searchParams.get('expression'), 'path=lixsketch/session-1')
   assert.equal(calls[3].init.method, 'DELETE')
   assert.deepEqual(harness.batches[0].map(({ sql }) => sql.match(/DELETE FROM \w+/)[0]), [
     'DELETE FROM canvas_docs',
@@ -176,7 +188,7 @@ test('Cloudinary network failure preserves D1 records', async () => {
   assert.equal(harness.kv.size, 0)
 })
 
-test('a verified missing Cloudinary folder allows cleanup when the workspace has no assets', async () => {
+test('an exact folder search with no matches allows cleanup when the workspace has no assets', async () => {
   const { runScheduledSceneCleanup } = await loadCleanupModule()
   const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
   const calls = []
@@ -186,7 +198,9 @@ test('a verified missing Cloudinary folder allows cleanup when the workspace has
     if (url.pathname.includes('/resources/')) {
       return response({ deleted: {}, partial: false })
     }
-    return response({ error: { message: 'Resource not found - lixsketch/session-1' } }, 404)
+    assert.equal(url.pathname, '/v1_1/elixpo/folders/search')
+    assert.equal(url.searchParams.get('expression'), 'path=lixsketch/session-1')
+    return response({ total_count: 0, folders: [] })
   }
 
   const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
@@ -198,14 +212,31 @@ test('a verified missing Cloudinary folder allows cleanup when the workspace has
   assert.deepEqual(harness.scenes, [])
 })
 
-test('an unverified folder lookup 404 preserves D1 records', async () => {
+test('a Cloudinary folder search 404 preserves D1 records', async () => {
   const { runScheduledSceneCleanup } = await loadCleanupModule()
   const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
   const fetchImpl = async (input) => {
     if (new URL(input).pathname.includes('/resources/')) {
       return response({ deleted: {}, partial: false })
     }
-    return response({ error: { message: '' } }, 404)
+    return response({ error: { message: 'Resource not found' } }, 404)
+  }
+
+  const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
+
+  assert.deepEqual(result, { deleted: 0, failed: 1 })
+  assert.equal(harness.batches.length, 0)
+  assert.equal(harness.scenes.length, 1)
+})
+
+test('an empty folder result with a positive total count preserves D1 records', async () => {
+  const { runScheduledSceneCleanup } = await loadCleanupModule()
+  const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
+  const fetchImpl = async (input) => {
+    if (new URL(input).pathname.includes('/resources/')) {
+      return response({ deleted: {}, partial: false })
+    }
+    return response({ total_count: 1, folders: [] })
   }
 
   const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
@@ -222,8 +253,37 @@ test('Cloudinary folder deletion failure preserves D1 records', async () => {
   const fetchImpl = async (input, init) => {
     calls++
     if (calls === 1) return response({ deleted: {}, partial: false })
-    if (init.method === 'GET') return response({ folders: [] })
+    if (new URL(input).pathname.endsWith('/folders/search')) {
+      return response({
+        total_count: 1,
+        folders: [{ path: 'lixsketch/session-1' }],
+      })
+    }
     return response({ error: { message: 'Cloudinary unavailable' } }, 503)
+  }
+
+  const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
+
+  assert.deepEqual(result, { deleted: 0, failed: 1 })
+  assert.equal(harness.batches.length, 0)
+  assert.equal(harness.scenes.length, 1)
+})
+
+test('a malformed folder deletion success response preserves D1 records', async () => {
+  const { runScheduledSceneCleanup } = await loadCleanupModule()
+  const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
+  const fetchImpl = async (input) => {
+    const url = new URL(input)
+    if (url.pathname.includes('/resources/')) {
+      return response({ deleted: {}, partial: false })
+    }
+    if (url.pathname.endsWith('/folders/search')) {
+      return response({
+        total_count: 1,
+        folders: [{ path: 'lixsketch/session-1' }],
+      })
+    }
+    return response({ deleted: { 'lixsketch/session-1': true } })
   }
 
   const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
@@ -288,7 +348,12 @@ test('one failed session does not block cleanup of another stale session', async
       return response({ error: { message: 'service unavailable' } }, 503)
     }
     if (url.pathname.includes('/resources/')) return response({ deleted: {}, partial: false })
-    if (init.method === 'GET') return response({ folders: [] })
+    if (url.pathname.endsWith('/folders/search')) {
+      return response({
+        total_count: 1,
+        folders: [{ path: 'lixsketch/session-b' }],
+      })
+    }
     return response({ deleted: ['lixsketch/session-b'] })
   }
 
