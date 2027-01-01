@@ -82,18 +82,21 @@ export async function deleteCloudinaryFolder(
   const folder = `lixsketch/${sessionId}`;
   const resourcePrefix = `${folder}/`;
   let nextCursor: string | undefined;
+  const authorization = `Basic ${btoa(`${env.CLOUDINARY_KEY}:${env.CLOUDINARY_SECRET}`)}`;
 
   do {
     const params = new URLSearchParams({ prefix: resourcePrefix });
     if (nextCursor) params.set('next_cursor', nextCursor);
 
     const response = await fetchImpl(
-      `https://api.cloudinary.com/v1_1/${CLOUDINARY_NAME}/resources/image/upload?${params}`,
+      `https://api.cloudinary.com/v1_1/${CLOUDINARY_NAME}/resources/image/upload`,
       {
         method: 'DELETE',
         headers: {
-          Authorization: `Basic ${btoa(`${env.CLOUDINARY_KEY}:${env.CLOUDINARY_SECRET}`)}`,
+          Authorization: authorization,
+          'Content-Type': 'application/x-www-form-urlencoded',
         },
+        body: params.toString(),
       }
     );
     const body = await readCloudinaryResponse(response, 'resource deletion');
@@ -118,19 +121,50 @@ export async function deleteCloudinaryFolder(
   } while (nextCursor);
 
   const folderPath = folder.split('/').map(encodeURIComponent).join('/');
-  const folderResponse = await fetchImpl(
-    `https://api.cloudinary.com/v1_1/${CLOUDINARY_NAME}/folders/${folderPath}`,
+  const folderUrl = `https://api.cloudinary.com/v1_1/${CLOUDINARY_NAME}/folders/${folderPath}`;
+  const folderLookup = await fetchImpl(
+    folderUrl,
     {
-      method: 'DELETE',
+      method: 'GET',
       headers: {
-        Authorization: `Basic ${btoa(`${env.CLOUDINARY_KEY}:${env.CLOUDINARY_SECRET}`)}`,
+        Authorization: authorization,
       },
     }
   );
+
+  if (folderLookup.status === 404) {
+    if (await isCloudinaryFolderNotFound(folderLookup)) return;
+    throw new Error('Cloudinary folder lookup returned an unverified not-found response');
+  }
+
+  const folderLookupBody = await readCloudinaryResponse(folderLookup, 'folder lookup');
+  if (!Array.isArray(folderLookupBody.folders)) {
+    throw new Error('Cloudinary folder lookup returned an invalid result');
+  }
+
+  const folderResponse = await fetchImpl(folderUrl, {
+    method: 'DELETE',
+    headers: { Authorization: authorization },
+  });
   const folderBody = await readCloudinaryResponse(folderResponse, 'folder deletion');
   if (!Array.isArray(folderBody.deleted) || !folderBody.deleted.includes(folder)) {
     throw new Error('Cloudinary did not confirm folder deletion');
   }
+}
+
+async function isCloudinaryFolderNotFound(response: Response): Promise<boolean> {
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error('Cloudinary folder lookup returned invalid JSON');
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const error = (body as CloudinaryResponse).error;
+  if (!error || typeof error !== 'object' || Array.isArray(error)) return false;
+  const message = (error as CloudinaryResponse).message;
+  return typeof message === 'string' && message.trim().length > 0;
 }
 
 async function readCloudinaryResponse(

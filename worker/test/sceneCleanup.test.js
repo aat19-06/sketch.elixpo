@@ -74,11 +74,12 @@ function createHarness(initialScenes, { failBatch = false, failBatchResult = fal
 }
 
 function successfulCloudinaryFetch() {
-  return async (input) => {
+  return async (input, init) => {
     const url = new URL(input)
     if (url.pathname.includes('/resources/')) {
       return response({ deleted: { 'lixsketch/session-1/image': 'deleted' }, partial: false })
     }
+    if (init.method === 'GET') return response({ folders: [] })
     return response({ deleted: ['lixsketch/session-1'] })
   }
 }
@@ -87,10 +88,11 @@ test('successful Cloudinary deletion is followed by batched D1 cleanup', async (
   const { runScheduledSceneCleanup } = await loadCleanupModule()
   const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
   const calls = []
-  const fetchImpl = async (input) => {
+  const fetchImpl = async (input, init) => {
     const url = new URL(input)
-    calls.push(url)
-    if (url.pathname.includes('/resources/') && !url.searchParams.has('next_cursor')) {
+    calls.push({ url, init })
+    const params = new URLSearchParams(init.body || '')
+    if (url.pathname.includes('/resources/') && !params.has('next_cursor')) {
       return response({
         deleted: { 'lixsketch/session-1/image': 'deleted' },
         partial: true,
@@ -100,15 +102,21 @@ test('successful Cloudinary deletion is followed by batched D1 cleanup', async (
     if (url.pathname.includes('/resources/')) {
       return response({ deleted: {}, partial: false })
     }
+    if (init.method === 'GET') return response({ folders: [] })
     return response({ deleted: ['lixsketch/session-1'] })
   }
 
   const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
 
   assert.deepEqual(result, { deleted: 1, failed: 0 })
-  assert.equal(calls.length, 3)
-  assert.equal(new URLSearchParams(calls[0].search).get('prefix'), 'lixsketch/session-1/')
-  assert.equal(new URLSearchParams(calls[1].search).get('next_cursor'), 'cursor-2')
+  assert.equal(calls.length, 4)
+  assert.equal(calls[0].url.search, '')
+  assert.equal(calls[0].init.method, 'DELETE')
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/x-www-form-urlencoded')
+  assert.equal(new URLSearchParams(calls[0].init.body).get('prefix'), 'lixsketch/session-1/')
+  assert.equal(new URLSearchParams(calls[1].init.body).get('next_cursor'), 'cursor-2')
+  assert.equal(calls[2].init.method, 'GET')
+  assert.equal(calls[3].init.method, 'DELETE')
   assert.deepEqual(harness.batches[0].map(({ sql }) => sql.match(/DELETE FROM \w+/)[0]), [
     'DELETE FROM canvas_docs',
     'DELETE FROM image_assets',
@@ -168,13 +176,71 @@ test('Cloudinary network failure preserves D1 records', async () => {
   assert.equal(harness.kv.size, 0)
 })
 
+test('a verified missing Cloudinary folder allows cleanup when the workspace has no assets', async () => {
+  const { runScheduledSceneCleanup } = await loadCleanupModule()
+  const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
+  const calls = []
+  const fetchImpl = async (input, init) => {
+    const url = new URL(input)
+    calls.push({ url, init })
+    if (url.pathname.includes('/resources/')) {
+      return response({ deleted: {}, partial: false })
+    }
+    return response({ error: { message: 'Resource not found - lixsketch/session-1' } }, 404)
+  }
+
+  const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
+
+  assert.deepEqual(result, { deleted: 1, failed: 0 })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].init.method, 'GET')
+  assert.equal(harness.batches.length, 1)
+  assert.deepEqual(harness.scenes, [])
+})
+
+test('an unverified folder lookup 404 preserves D1 records', async () => {
+  const { runScheduledSceneCleanup } = await loadCleanupModule()
+  const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
+  const fetchImpl = async (input) => {
+    if (new URL(input).pathname.includes('/resources/')) {
+      return response({ deleted: {}, partial: false })
+    }
+    return response({ error: { message: '' } }, 404)
+  }
+
+  const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
+
+  assert.deepEqual(result, { deleted: 0, failed: 1 })
+  assert.equal(harness.batches.length, 0)
+  assert.equal(harness.scenes.length, 1)
+})
+
+test('Cloudinary folder deletion failure preserves D1 records', async () => {
+  const { runScheduledSceneCleanup } = await loadCleanupModule()
+  const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }])
+  let calls = 0
+  const fetchImpl = async (input, init) => {
+    calls++
+    if (calls === 1) return response({ deleted: {}, partial: false })
+    if (init.method === 'GET') return response({ folders: [] })
+    return response({ error: { message: 'Cloudinary unavailable' } }, 503)
+  }
+
+  const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
+
+  assert.deepEqual(result, { deleted: 0, failed: 1 })
+  assert.equal(harness.batches.length, 0)
+  assert.equal(harness.scenes.length, 1)
+})
+
 test('D1 batch failure retains metadata and a later run retries without repeating Cloudinary deletion', async () => {
   const { runScheduledSceneCleanup } = await loadCleanupModule()
   const harness = createHarness([{ id: 'scene-1', session_id: 'session-1' }], { failBatch: true })
   let fetchCalls = 0
-  const fetchImpl = async (input) => {
+  const cloudinaryFetch = successfulCloudinaryFetch()
+  const fetchImpl = async (input, init) => {
     fetchCalls++
-    return successfulCloudinaryFetch()(input)
+    return cloudinaryFetch(input, init)
   }
 
   const first = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
@@ -182,7 +248,7 @@ test('D1 batch failure retains metadata and a later run retries without repeatin
   assert.deepEqual(first, { deleted: 0, failed: 1 })
   assert.equal(harness.scenes.length, 1)
   assert.equal(harness.kv.get('scheduled-cleanup:cloudinary-deleted:scene-1'), 'done')
-  assert.equal(fetchCalls, 2)
+  assert.equal(fetchCalls, 3)
 
   const second = await runScheduledSceneCleanup(harness.env, {
     fetchImpl: async () => { throw new Error('Cloudinary should not be called again') },
@@ -215,14 +281,15 @@ test('one failed session does not block cleanup of another stale session', async
     { id: 'scene-a', session_id: 'session-a' },
     { id: 'scene-b', session_id: 'session-b' },
   ])
-  const fetchImpl = async (input) => {
+  const fetchImpl = async (input, init) => {
     const url = new URL(input)
-    if (url.searchParams.get('prefix') === 'lixsketch/session-a/') {
+    const params = new URLSearchParams(init.body || '')
+    if (params.get('prefix') === 'lixsketch/session-a/') {
       return response({ error: { message: 'service unavailable' } }, 503)
     }
-    return url.pathname.includes('/resources/')
-      ? response({ deleted: {}, partial: false })
-      : response({ deleted: ['lixsketch/session-b'] })
+    if (url.pathname.includes('/resources/')) return response({ deleted: {}, partial: false })
+    if (init.method === 'GET') return response({ folders: [] })
+    return response({ deleted: ['lixsketch/session-b'] })
   }
 
   const result = await runScheduledSceneCleanup(harness.env, { fetchImpl, logger: harness.logger })
